@@ -107,7 +107,12 @@ class SelfCollisionKinematicsCfg:
         )
         num_self_collisions = collision_pairs.shape[0]
         max_threads_per_block = 512
-        log_debug("Self Collision skipped %: " + str(100 * float(skip_count) / all_val))
+        # A robot configuration may intentionally disable every self-collision
+        # pair.  In that valid case there is no pair to classify, so ``all_val``
+        # is zero.  Keep the empty collision table and avoid turning it into a
+        # controller-initialization failure.
+        skipped_percent = 0.0 if all_val == 0 else 100 * float(skip_count) / all_val
+        log_debug("Self Collision skipped %: " + str(skipped_percent))
         log_debug("Self Collision count: " + str(num_self_collisions))
         log_debug(
             "Self Collision per thread: "

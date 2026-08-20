@@ -91,6 +91,18 @@ def self_collision_distance(
     Note:
         Modifies output tensors in-place
     """
+    if num_collision_pairs <= 0:
+        # Empty self-collision tables are valid.  Clear all output buffers so
+        # a reused autograd cost object cannot expose a previous result, then
+        # skip the CUDA launch because cuda.core rejects grid=0/block=0.
+        out_distance.zero_()
+        out_vec.zero_()
+        pair_distance.zero_()
+        sparse_index.zero_()
+        block_batch_max_value.zero_()
+        block_batch_max_index.zero_()
+        return
+
     runtime = get_runtime()
     cache = runtime.get_cuda_core_cache()
     kernel_config = GeometryKernelCfg()

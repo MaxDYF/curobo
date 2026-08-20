@@ -194,7 +194,16 @@ class Kinematics:
         if q.ndim == 1:
             q = q.unsqueeze(0).unsqueeze(0)
         elif q.ndim == 2:
-            q = q.unsqueeze(1)
+            if q.shape[-1] == self.dof:
+                q = q.unsqueeze(1)
+            elif q.shape[0] == self.dof and q.shape[1] == 1:
+                # A singleton JointState can be unsqueezed at axis 1 by a
+                # caller, producing [dof, 1].  This layout is unambiguous for
+                # a known robot model; normalize it to the fused kernel's
+                # canonical [batch, horizon, dof] representation.
+                q = q.transpose(0, 1).unsqueeze(1)
+            else:
+                q = q.unsqueeze(1)
         return self._forward(q, idxs_env=idxs_env)
 
     def get_robot_link_meshes(self) -> List[Mesh]:

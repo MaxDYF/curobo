@@ -88,6 +88,7 @@ class MeshData:
     Tensor layouts:
         - mesh_ids: (num_envs, max_n) - int64 Warp mesh handles
         - dims: (num_envs, max_n, 4) - bounding box dimensions [x, y, z, pad]
+        - bbox_centers: (num_envs, max_n, 3) - local-frame bbox centers
         - inv_pose: (num_envs, max_n, 8) - inverse pose [x, y, z, qw, qx, qy, qz, pad]
         - enable: (num_envs, max_n) - uint8 flags
         - count: (num_envs,) - int32 active counts
@@ -98,6 +99,9 @@ class MeshData:
 
     #: Mesh bounding box dimensions [x, y, z, pad] in local frame.
     dims: torch.Tensor
+
+    #: Mesh bounding box centers [x, y, z] in local frame.
+    bbox_centers: torch.Tensor
 
     #: Inverse pose [x, y, z, qw, qx, qy, qz] with padding.
     inv_pose: torch.Tensor
@@ -133,7 +137,7 @@ class MeshData:
         """Initialize Warp device after dataclass creation."""
         if self._wp_device is None:
             object.__setattr__(
-                self, "_wp_device", wp.torch.device_from_torch(self.device_cfg.device)
+                self, "_wp_device", wp.device_from_torch(self.device_cfg.device)
             )
 
     # -------------------------------------------------------------------------
@@ -167,6 +171,11 @@ class MeshData:
             dtype=device_cfg.dtype,
             device=device_cfg.device,
         )
+        bbox_centers = torch.zeros(
+            (num_envs, max_n, 3),
+            dtype=device_cfg.dtype,
+            device=device_cfg.device,
+        )
         inv_pose = torch.zeros(
             (num_envs, max_n, 8),
             dtype=device_cfg.dtype,
@@ -182,6 +191,7 @@ class MeshData:
         return cls(
             mesh_ids=mesh_ids,
             dims=dims,
+            bbox_centers=bbox_centers,
             inv_pose=inv_pose,
             enable=enable,
             count=count,
@@ -312,6 +322,9 @@ class MeshData:
         dims_list = torch.zeros(
             (num_meshes, 3), device=self.device_cfg.device, dtype=self.device_cfg.dtype
         )
+        bbox_centers_list = torch.zeros(
+            (num_meshes, 3), device=self.device_cfg.device, dtype=self.device_cfg.dtype
+        )
 
         for i, mesh in enumerate(meshes):
             mesh_data = self._load_mesh_into_cache(mesh)
@@ -321,12 +334,14 @@ class MeshData:
             # Compute bounding box dimensions from mesh bounds
             lower, upper = mesh_data.get_bounds()
             dims_list[i] = upper - lower
+            bbox_centers_list[i] = (lower + upper) * 0.5
 
         pose_buffer = Pose.from_batch_list(pose_list, self.device_cfg)
         inv_pose_buffer = pose_buffer.inverse()
 
         self.mesh_ids[env_idx, :num_meshes] = id_list
         self.dims[env_idx, :num_meshes, :3] = dims_list
+        self.bbox_centers[env_idx, :num_meshes] = bbox_centers_list
         self.inv_pose[env_idx, :num_meshes, :7] = inv_pose_buffer.get_pose_vector()
         self.enable[env_idx, :num_meshes] = 1
         self.enable[env_idx, num_meshes:] = 0
@@ -357,9 +372,11 @@ class MeshData:
         # Compute bounding box dimensions from mesh bounds
         lower, upper = mesh_data.get_bounds()
         mesh_dims = upper - lower
+        bbox_center = (lower + upper) * 0.5
 
         self.mesh_ids[env_idx, current_count] = mesh_data.mesh_id
         self.dims[env_idx, current_count, :3] = mesh_dims
+        self.bbox_centers[env_idx, current_count] = bbox_center
         self.inv_pose[env_idx, current_count, :7] = obj_w_pose.get_pose_vector()
         self.enable[env_idx, current_count] = 1
         self.names[env_idx][current_count] = mesh_data.name
@@ -436,6 +453,10 @@ class MeshData:
                 self.count[env_idx] = mesh_idx + 1
 
         self.mesh_ids[env_idx, mesh_idx] = warp_mesh_id
+        # The external Warp mesh does not provide bounds here.  Invalidate
+        # cached bounds so the SDF path falls back to its conservative query.
+        self.dims[env_idx, mesh_idx] = 0.0
+        self.bbox_centers[env_idx, mesh_idx] = 0.0
         self.inv_pose[env_idx, mesh_idx, :7] = obj_w_pose.get_pose_vector()
         self.enable[env_idx, mesh_idx] = 1
         self.names[env_idx][mesh_idx] = name
@@ -507,6 +528,7 @@ class MeshData:
         s = MeshDataWarp()
         s.mesh_ids = wp.from_torch(self.mesh_ids.view(-1), dtype=wp.uint64)
         s.dims = wp.from_torch(self.dims.view(-1, 4), dtype=wp.float32)
+        s.bbox_centers = wp.from_torch(self.bbox_centers.view(-1, 3), dtype=wp.vec3)
         s.inv_pose = wp.from_torch(self.inv_pose.view(-1, 8), dtype=wp.float32)
         s.enable = wp.from_torch(self.enable.view(-1), dtype=wp.uint8)
         s.n_per_env = wp.from_torch(self.count.view(-1), dtype=wp.int32)
@@ -528,6 +550,7 @@ class MeshDataWarp:
     Attributes:
         mesh_ids: Warp mesh handles for BVH queries. Shape: (num_envs * max_n,).
         dims: Bounding box dimensions [x, y, z, pad]. Shape: (num_envs * max_n, 4).
+        bbox_centers: Mesh bounding box centers in local frame. Shape: (num_envs * max_n, 3).
         inv_pose: Inverse pose [x, y, z, qw, qx, qy, qz, pad]. Shape: (num_envs * max_n, 8).
         enable: Enable flag per mesh. 1 = active, 0 = disabled.
         n_per_env: Number of active meshes per environment.
@@ -538,6 +561,7 @@ class MeshDataWarp:
 
     mesh_ids: wp.array(dtype=wp.uint64)
     dims: wp.array2d(dtype=wp.float32)
+    bbox_centers: wp.array(dtype=wp.vec3)
     inv_pose: wp.array2d(dtype=wp.float32)
     enable: wp.array(dtype=wp.uint8)
     n_per_env: wp.array(dtype=wp.int32)
@@ -551,6 +575,58 @@ class MeshDataWarp:
 # =============================================================================
 
 _SDF_EPS = 1e-6
+
+
+@wp.func
+def _mesh_query_max_distance(
+    obs_set: MeshDataWarp,
+    flat_idx: wp.int32,
+    local_pt: wp.vec3,
+) -> wp.float32:
+    """Return the query radius, or its negative when the query must miss.
+
+    The mesh AABB gives a conservative lower bound on the distance to any
+    triangle.  Avoid traversing the mesh BVH when that lower bound already
+    exceeds the same radius that the full query would use.  A zero-size bbox
+    denotes an externally supplied Warp mesh with unknown bounds; retain the
+    conservative query in that case.
+    """
+    bounding_box_size = wp.vec3(
+        obs_set.dims[flat_idx, 0],
+        obs_set.dims[flat_idx, 1],
+        obs_set.dims[flat_idx, 2],
+    )
+    max_distance = wp.length(bounding_box_size) * 0.5
+    if obs_set.max_dist > max_distance:
+        max_distance = obs_set.max_dist
+
+    if max_distance <= _SDF_EPS:
+        return max_distance
+
+    # A zero bbox is used by update_from_warp_id() when the mesh geometry is
+    # owned externally, so its cached center is not a valid broad-phase bound.
+    if wp.length(bounding_box_size) <= _SDF_EPS:
+        return max_distance
+
+    center = obs_set.bbox_centers[flat_idx]
+    half_size = bounding_box_size * 0.5
+
+    dx = wp.abs(local_pt[0] - center[0]) - half_size[0]
+    dy = wp.abs(local_pt[1] - center[1]) - half_size[1]
+    dz = wp.abs(local_pt[2] - center[2]) - half_size[2]
+    if dx < 0.0:
+        dx = 0.0
+    if dy < 0.0:
+        dy = 0.0
+    if dz < 0.0:
+        dz = 0.0
+
+    # Keep a tiny numerical margin because dims and centers are cached in
+    # float tensors and reconstructed into lower/upper bounds below.
+    query_radius = max_distance + _SDF_EPS
+    if dx * dx + dy * dy + dz * dz > query_radius * query_radius:
+        return -max_distance
+    return max_distance
 
 
 def is_obs_enabled(
@@ -621,12 +697,12 @@ def compute_local_sdf(
     flat_idx = get_obs_idx(env_idx, local_idx, obs_set.max_n)
     mesh_id = obs_set.mesh_ids[flat_idx]
 
-    # calculate max_distance based on bounding box of the mesh so that we
-    # can make sure even very interior points can be accounted for.
-    bounding_box_size = wp.vec3(obs_set.dims[flat_idx,0],
-    obs_set.dims[flat_idx,1],
-    obs_set.dims[flat_idx,2])
-    max_distance = wp.length(bounding_box_size) * 0.5
+    # The negative result is a conservative AABB early-out.  It means the
+    # closest surface is farther than the full query radius, so returning the
+    # radius preserves Warp's miss-distance contract without a BVH traversal.
+    max_distance = _mesh_query_max_distance(obs_set, flat_idx, local_pt)
+    if max_distance < 0.0:
+        return -max_distance
 
     # Query mesh for closest point
     result = wp.mesh_query_point(mesh_id, local_pt, max_distance)
@@ -667,13 +743,11 @@ def compute_local_sdf_with_grad(
     flat_idx = get_obs_idx(env_idx, local_idx, obs_set.max_n)
     mesh_id = obs_set.mesh_ids[flat_idx]
 
-    # calculate max_distance based on bounding box of the mesh so that we
-    # can make sure even very interior points can be accounted for.
-    # obs_set.dims[flat_idx] contains the bounding box dimensions of the mesh[x, y, z].
-    bounding_box_size = wp.vec3(obs_set.dims[flat_idx,0],
-    obs_set.dims[flat_idx,1],
-    obs_set.dims[flat_idx,2])
-    max_distance = wp.length(bounding_box_size) * 0.5
+    # Keep the no-gradient and gradient paths on the same conservative
+    # broad-phase/query-radius policy.
+    max_distance = _mesh_query_max_distance(obs_set, flat_idx, local_pt)
+    if max_distance < 0.0:
+        return wp.vec4(-max_distance, 0.0, 0.0, 0.0)
 
     # Query mesh for closest point
     result = wp.mesh_query_point(mesh_id, local_pt, max_distance)
@@ -689,9 +763,12 @@ def compute_local_sdf_with_grad(
     # Signed distance: negative inside, positive outside
     signed_dist = dis_length * result.sign
 
-    # Gradient in local frame pointing toward obstacle
+    # The generic collision kernel accumulates the gradient of collision
+    # penetration, not the gradient of signed distance.  Match the v1 mesh
+    # kernel and the native v2 cuboid implementation: Warp's sign selects the
+    # correct direction outside (+1) and inside (-1) the mesh.
     grad_local = wp.vec3(0.0, 0.0, 0.0)
     if dis_length > _SDF_EPS:
-        grad_local = -delta / dis_length
+        grad_local = result.sign * delta / dis_length
 
     return wp.vec4(signed_dist, grad_local[0], grad_local[1], grad_local[2])

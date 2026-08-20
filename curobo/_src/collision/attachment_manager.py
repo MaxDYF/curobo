@@ -166,7 +166,10 @@ class AttachmentManager:
                     position=obj_to_link_poses.position[i: i + 1],
                     quaternion=obj_to_link_poses.quaternion[i: i + 1],
                 )
-                transformed = env_pose.transform_points(centers).squeeze(0)
+                # ``Pose.transform_points`` returns ``[num_spheres, 3]``.
+                # Keep the singleton sphere dimension so it can be
+                # concatenated with ``radii[:, None]`` below.
+                transformed = env_pose.transform_points(centers)
             else:
                 transformed = centers
 

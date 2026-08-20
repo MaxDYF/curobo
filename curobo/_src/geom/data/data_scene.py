@@ -319,26 +319,17 @@ class SceneData:
         Raises:
             ValueError: If obstacle not found in any type.
         """
-        if self.cuboids is not None:
-            try:
-                self.cuboids.update_pose(name, w_obj_pose=pose, env_idx=env_idx)
-                return
-            except RuntimeError:
-                pass
+        if self.cuboids is not None and name in self.cuboids.get_names(env_idx):
+            self.cuboids.update_pose(name, w_obj_pose=pose, env_idx=env_idx)
+            return
 
-        if self.meshes is not None:
-            try:
-                self.meshes.update_pose(name, w_obj_pose=pose, env_idx=env_idx)
-                return
-            except RuntimeError:
-                pass
+        if self.meshes is not None and name in self.meshes.get_names(env_idx):
+            self.meshes.update_pose(name, w_obj_pose=pose, env_idx=env_idx)
+            return
 
-        if self.voxels is not None:
-            try:
-                self.voxels.update_pose(name, w_obj_pose=pose, env_idx=env_idx)
-                return
-            except RuntimeError:
-                pass
+        if self.voxels is not None and name in self.voxels.get_names(env_idx):
+            self.voxels.update_pose(name, w_obj_pose=pose, env_idx=env_idx)
+            return
 
         log_and_raise(f"Obstacle '{name}' not found in environment {env_idx}")
 
@@ -358,26 +349,17 @@ class SceneData:
         Raises:
             ValueError: If obstacle not found in any type.
         """
-        if self.cuboids is not None:
-            try:
-                self.cuboids.set_enabled(name, enabled, env_idx)
-                return
-            except RuntimeError:
-                pass
+        if self.cuboids is not None and name in self.cuboids.get_names(env_idx):
+            self.cuboids.set_enabled(name, enabled, env_idx)
+            return
 
-        if self.meshes is not None:
-            try:
-                self.meshes.set_enabled(name, enabled, env_idx)
-                return
-            except RuntimeError:
-                pass
+        if self.meshes is not None and name in self.meshes.get_names(env_idx):
+            self.meshes.set_enabled(name, enabled, env_idx)
+            return
 
-        if self.voxels is not None:
-            try:
-                self.voxels.set_enabled(name, enabled, env_idx)
-                return
-            except RuntimeError:
-                pass
+        if self.voxels is not None and name in self.voxels.get_names(env_idx):
+            self.voxels.set_enabled(name, enabled, env_idx)
+            return
 
         log_and_raise(f"Obstacle '{name}' not found in environment {env_idx}")
 

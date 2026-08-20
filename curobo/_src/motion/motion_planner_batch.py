@@ -13,6 +13,7 @@ collision worlds), graph seeding is skipped.
 
 from __future__ import annotations
 
+import os
 from typing import Dict, List, Optional, Union
 
 import torch
@@ -32,7 +33,8 @@ from curobo._src.state.state_joint import JointState
 from curobo._src.state.state_joint_trajectory_ops import get_joint_state_at_horizon_index
 from curobo._src.types.pose import Pose
 from curobo._src.types.tool_pose import GoalToolPose, ToolPose
-from curobo._src.util.logging import log_and_raise
+from curobo._src.util.logging import log_and_raise, log_warn
+from curobo._src.util.torch_util import is_cuda_graph_reset_available
 
 
 class BatchMotionPlanner:
@@ -127,7 +129,36 @@ class BatchMotionPlanner:
             goal_state = current_state.clone()
             goal_state.position[..., 0] += 0.2
 
-            self.plan_cspace(goal_state, current_state)
+            # Warm the complete pose path.  The
+            # batch planner is normally queried with GoalToolPose, so a
+            # cspace-only warmup leaves the SeedIKSolver's batched
+            # pose-to-IK kernels (including LM seeds and CUDA graphs) cold
+            # until the first real grasp query.  That first query can then
+            # report zero IK successes even though the same batch is valid
+            # after the kernels have been initialized.
+            goal_tool_poses = self.compute_kinematics(goal_state).tool_poses.as_goal()
+            self.plan_pose(
+                goal_tool_poses,
+                current_state,
+                max_attempts=1,
+                # The graph planner is warmed separately below.  Keeping it
+                # out of the pose warmup avoids making IK initialization
+                # depend on graph seed construction.
+                enable_graph_attempt=1,
+            )
+
+            # A CUDA-graph solver cannot change between cspace and pose goal
+            # buffers unless graph reset has explicitly been enabled.  Isaac
+            # Kit deployments commonly leave that CuRobo runtime flag off;
+            # in that case the batch planner is pose-first by design and a
+            # cspace warmup would make the first real pose query fail while
+            # trying to reset an unavailable graph.  Keep the legacy cspace
+            # warmup for configurations that can safely reallocate graphs.
+            if (
+                not self.trajopt_solver.config.use_cuda_graph
+                or is_cuda_graph_reset_available()
+            ):
+                self.plan_cspace(goal_state, current_state)
             self.reset_seed()
 
         if enable_graph and self.graph_planner is not None:
@@ -135,6 +166,79 @@ class BatchMotionPlanner:
 
         self.ik_solver.config.exit_early = og_exit_early
         return True
+
+    def _debug_world_ik_failure(
+        self,
+        goal_tool_poses: GoalToolPose,
+        current_state: JointState,
+        result,
+    ) -> None:
+        """Optionally distinguish world-collision IK failure from pose failure.
+
+        This is intentionally opt-in because it performs one extra batched IK
+        solve and temporarily toggles every scene obstacle.  The enabled state
+        is restored even when the diagnostic solve raises.
+        """
+
+        if os.environ.get("CUROBO_DEBUG_WORLD_COLLISION") != "1":
+            return
+        log_warn("[IKWorldDebug] enabled")
+        scene = self.scene_collision_checker
+        if scene is None:
+            log_warn("[IKWorldDebug] skipped: no scene collision checker")
+            return
+        names = list(scene.get_obstacle_names())
+        if not names:
+            log_warn("[IKWorldDebug] skipped: scene has no obstacle names")
+            return
+
+        enabled = {}
+        for storage in scene.data.get_valid_data():
+            for index, name in enumerate(storage.get_names()):
+                enabled[name] = bool(storage.enable[0, index].item())
+        active_names = [name for name in names if enabled.get(name, False)]
+        if not active_names:
+            return
+
+        original_success = getattr(result, "success", None)
+        original_feasible = getattr(result, "feasible", None)
+        original_success_count = (
+            int(original_success.sum().item()) if original_success is not None else -1
+        )
+        original_feasible_count = (
+            int(original_feasible.sum().item()) if original_feasible is not None else -1
+        )
+        try:
+            for name in active_names:
+                scene.enable_obstacle(name, False)
+            no_world = self.ik_solver.solve_pose(
+                goal_tool_poses,
+                current_state=current_state,
+            )
+            no_world_success = getattr(no_world, "success", None)
+            no_world_feasible = getattr(no_world, "feasible", None)
+            no_world_success_count = (
+                int(no_world_success.sum().item())
+                if no_world_success is not None
+                else -1
+            )
+            no_world_feasible_count = (
+                int(no_world_feasible.sum().item())
+                if no_world_feasible is not None
+                else -1
+            )
+            log_warn(
+                "[IKWorldDebug] "
+                f"batch={goal_tool_poses.batch_size} obstacles={len(names)} "
+                f"active={len(active_names)} "
+                f"with_world_success={original_success_count} "
+                f"with_world_feasible={original_feasible_count} "
+                f"without_world_success={no_world_success_count} "
+                f"without_world_feasible={no_world_feasible_count}"
+            )
+        finally:
+            for name, is_enabled in enabled.items():
+                scene.enable_obstacle(name, is_enabled)
 
     def plan_pose(
         self,
@@ -174,6 +278,7 @@ class BatchMotionPlanner:
         best_result: Optional[TrajOptSolverResult] = None
         solved = torch.zeros(batch_size, dtype=torch.bool, device=device)
         total_time = 0.0
+        world_debug_done = False
 
         for attempt in range(max_attempts):
             ik_result = self.ik_solver.solve_pose(
@@ -184,6 +289,13 @@ class BatchMotionPlanner:
             total_time += ik_result.total_time
 
             if torch.count_nonzero(ik_result.success) == 0:
+                if not world_debug_done:
+                    self._debug_world_ik_failure(
+                        goal_tool_poses,
+                        current_state,
+                        ik_result,
+                    )
+                    world_debug_done = True
                 continue
 
             seed_traj = None

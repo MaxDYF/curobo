@@ -3,6 +3,7 @@
 #
 # Standard Library
 import inspect
+import os
 from functools import wraps
 
 # Third Party
@@ -23,7 +24,23 @@ def is_cuda_graph_available():
 
 
 def is_cuda_graph_reset_available():
-    if not curobo_runtime.cuda_graph_reset:
+    # Keep the native CuRobo runtime switch, and restore the documented v1
+    # deployment override for Kit images.  Isaac 6 ships CUDA 12.8, where
+    # ``torch.cuda.CUDAGraph.reset`` is supported; without this opt-in a
+    # pose->cspace planner reuse attempts to resize a captured graph and the
+    # solver raises ``CUDA graph reset is not available``.
+    env_value = os.environ.get("CUROBO_TORCH_CUDA_GRAPH_RESET")
+    if env_value is not None:
+        try:
+            if not bool(int(env_value)):
+                return False
+        except ValueError:
+            log_warn(
+                "Ignoring invalid CUROBO_TORCH_CUDA_GRAPH_RESET value: "
+                f"{env_value!r}"
+            )
+            return False
+    elif not curobo_runtime.cuda_graph_reset:
         return False
 
     # CUDA graph reset requires CUDA 12.0+

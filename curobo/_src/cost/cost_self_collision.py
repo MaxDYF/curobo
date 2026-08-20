@@ -107,6 +107,13 @@ class SelfCollisionCost(BaseCost):
         """
         self.validate_input(robot_spheres)
 
+        # An empty self-collision pair table is valid for robot models that
+        # intentionally disable self-collision checking.  The CUDA backend
+        # cannot launch a zero-sized grid, so represent this cost as an
+        # autograd-connected zero instead of entering the kernel.
+        if self.config.self_collision_kin_config.collision_pairs.shape[0] == 0:
+            return robot_spheres.sum(dim=(2, 3), keepdim=False).unsqueeze(-1) * 0.0
+
         dist = SelfCollisionDistance.apply(
             robot_spheres,
             self._out_distance,
