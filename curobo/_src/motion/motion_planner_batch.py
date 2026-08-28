@@ -14,6 +14,7 @@ collision worlds), graph seeding is skipped.
 from __future__ import annotations
 
 import os
+import time
 from typing import Dict, List, Optional, Union
 
 import torch
@@ -33,7 +34,7 @@ from curobo._src.state.state_joint import JointState
 from curobo._src.state.state_joint_trajectory_ops import get_joint_state_at_horizon_index
 from curobo._src.types.pose import Pose
 from curobo._src.types.tool_pose import GoalToolPose, ToolPose
-from curobo._src.util.logging import log_and_raise, log_warn
+from curobo._src.util.logging import log_and_raise, log_info, log_warn
 from curobo._src.util.torch_util import is_cuda_graph_reset_available
 
 
@@ -271,7 +272,7 @@ class BatchMotionPlanner:
             TrajOptSolverResult with per-problem success, or None if IK
             never found any solution across all attempts.
         """
-        batch_size = self.batch_size
+        batch_size = goal_tool_poses.batch_size
         num_seeds = self.trajopt_solver.config.num_seeds
         device = current_state.position.device
 
@@ -281,6 +282,7 @@ class BatchMotionPlanner:
         world_debug_done = False
 
         for attempt in range(max_attempts):
+            attempt_start = time.perf_counter()
             ik_result = self.ik_solver.solve_pose(
                 goal_tool_poses,
                 return_seeds=num_seeds,
@@ -289,6 +291,18 @@ class BatchMotionPlanner:
             total_time += ik_result.total_time
 
             if torch.count_nonzero(ik_result.success) == 0:
+                log_info(
+                    "[CuroboBatchSolverTiming] phase=ik_only attempt=%d "
+                    "batch=%d seeds=%d ik_total=%.3fs ik_solve=%.3fs wall=%.3fs "
+                    "ik_success=0",
+                    "de_logger",
+                    attempt,
+                    batch_size,
+                    num_seeds,
+                    float(ik_result.total_time),
+                    float(ik_result.solve_time),
+                    time.perf_counter() - attempt_start,
+                )
                 if not world_debug_done:
                     self._debug_world_ik_failure(
                         goal_tool_poses,
@@ -315,6 +329,23 @@ class BatchMotionPlanner:
                 use_implicit_goal=use_implicit_goal,
             )
             total_time += trajopt_result.total_time
+            log_info(
+                "[CuroboBatchSolverTiming] phase=ik_trajopt attempt=%d "
+                "batch=%d seeds=%d ik_total=%.3fs ik_solve=%.3fs "
+                "trajopt_total=%.3fs trajopt_solve=%.3fs wall=%.3fs "
+                "ik_success=%d trajopt_success=%d",
+                "de_logger",
+                attempt,
+                batch_size,
+                num_seeds,
+                float(ik_result.total_time),
+                float(ik_result.solve_time),
+                float(trajopt_result.total_time),
+                float(trajopt_result.solve_time),
+                time.perf_counter() - attempt_start,
+                int(torch.count_nonzero(ik_result.success)),
+                int(torch.count_nonzero(trajopt_result.success)),
+            )
 
             if best_result is None:
                 best_result = trajopt_result
@@ -355,7 +386,7 @@ class BatchMotionPlanner:
         Returns:
             TrajOptSolverResult with per-problem success.
         """
-        batch_size = self.batch_size
+        batch_size = goal_states.position.shape[0]
         device = current_state.position.device
 
         best_result: Optional[TrajOptSolverResult] = None

@@ -72,6 +72,14 @@ def _pad_batch_inputs(
             current_state.acceleration = torch.cat(
                 [current_state.acceleration, current_state.acceleration[:1].expand(pad, -1)], dim=0,
             )
+        if current_state.jerk is not None:
+            current_state.jerk = torch.cat(
+                [current_state.jerk, current_state.jerk[:1].expand(pad, -1)], dim=0,
+            )
+        if current_state.dt is not None:
+            current_state.dt = torch.cat(
+                [current_state.dt, current_state.dt[:1].expand(pad, *current_state.dt.shape[1:])], dim=0,
+            )
     if seed_config is not None:
         seed_config = torch.cat(
             [seed_config, seed_config[:1].expand(pad, *[-1] * (seed_config.ndim - 1))], dim=0,
